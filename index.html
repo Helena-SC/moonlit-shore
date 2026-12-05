@@ -347,26 +347,16 @@
 
       // ---------- Star sky dome (procedural + optional texture) ----------
       // If you have "huan-xiang-shi-xing-xi-bei-jing.jpg" in repo root, it will be used gently.
-      let bgTex = null;
-      try{
-        bgTex = await new Promise((resolve) => {
-          const tl = new THREE.TextureLoader();
-          tl.load("./huan-xiang-shi-xing-xi-bei-jing.jpg", (t) => {
-            t.colorSpace = THREE.SRGBColorSpace;
-            t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy?.() || 1);
-            resolve(t);
-          }, undefined, () => resolve(null));
-        });
-      }catch(_){ bgTex = null; }
-
+      // It's ~10 MB, so it loads in the background and fades in (see tick) instead of
+      // holding the first frame on a black screen.
       const skyGeo = new THREE.SphereGeometry(2600, 48, 24);
       const skyMat = new THREE.ShaderMaterial({
         side: THREE.BackSide,
         uniforms: {
           uTime:   { value: 0 },
           uLight:  { value: parseFloat(ui.light.value) },
-          uBG:     { value: bgTex },
-          uUseBG:  { value: bgTex ? 1.0 : 0.0 },
+          uBG:     { value: null },
+          uUseBG:  { value: 0.0 },   // 0 -> 1 fade once the texture is ready
         },
         vertexShader: `
           varying vec3 vDir;
@@ -436,10 +426,10 @@
             col += starCol * (s1 * 0.42 + s2 * 0.85);
 
             // optional background image (very subtle, acts like nebula tint)
-            if (uUseBG > 0.5){
+            if (uUseBG > 0.0){
               vec3 bg = texture2D(uBG, vUv).rgb;
               // keep it subtle and dark
-              col = mix(col, bg * 0.32 + col * 0.68, 0.32);
+              col = mix(col, bg * 0.32 + col * 0.68, 0.32 * uUseBG);
             }
 
             // lighting slider slightly boosts sky clarity (not too much)
@@ -450,6 +440,14 @@
         `
       });
       scene.add(new THREE.Mesh(skyGeo, skyMat));
+
+      let bgReady = false;
+      new THREE.TextureLoader().load("./huan-xiang-shi-xing-xi-bei-jing.jpg", (t) => {
+        t.colorSpace = THREE.SRGBColorSpace;
+        t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy?.() || 1);
+        skyMat.uniforms.uBG.value = t;
+        bgReady = true;
+      }, undefined, () => {}); // missing image: keep the procedural sky
 
       // ---------- Lighting (night: bluish key + soft fill) ----------
       const ambient = new THREE.AmbientLight(0x9fb8ff, 0.16);
@@ -510,10 +508,11 @@
             float qa = steep * amp;
             vec3 disp = vec3(dir.x * qa * c, amp * s, dir.y * qa * c);
 
-            // normal accumulator (approx)
-            nAcc.x += -dir.x * qa * freq * s;
-            nAcc.z += -dir.y * qa * freq * s;
-            nAcc.y +=  1.0 - (steep * amp * freq) * c * 0.10;
+            // normal accumulator (approx); the slope of amp*sin(ph) goes with cos(ph), so tilt
+            // with c (with s the shading was a quarter wave off the geometry)
+            nAcc.x += -dir.x * qa * freq * c;
+            nAcc.z += -dir.y * qa * freq * c;
+            nAcc.y +=  1.0 - (steep * amp * freq) * s * 0.10;
 
             return disp;
           }
@@ -569,6 +568,9 @@
         fragmentShader: `
           precision highp float;
 
+          uniform float uTime;
+          uniform float uWind;
+          uniform float uHeight;
           uniform float uLight;
           uniform vec3 uSunDir;
           uniform vec3 uCamPos;
@@ -585,8 +587,25 @@
             return F0 + (1.0 - F0) * pow(1.0 - cosTheta, 5.0);
           }
 
+          // Slope of a few short ripples (1-6 units), evaluated per pixel. The vertex waves are far
+          // too smooth at ~2.6 units per quad to break the reflection into glints on their own.
+          vec2 rippleSlope(vec2 p, float t){
+            vec2 g = vec2(0.0);
+            vec2 d;
+            d = normalize(vec2( 1.00,  0.30)); g += d * 1.10 * cos(dot(p, d)*1.10 + t*1.9);
+            d = normalize(vec2(-0.45,  0.90)); g += d * 1.75 * cos(dot(p, d)*1.75 + t*2.4) * 0.80;
+            d = normalize(vec2( 0.20, -1.00)); g += d * 2.60 * cos(dot(p, d)*2.60 + t*3.0) * 0.60;
+            d = normalize(vec2( 0.85,  0.55)); g += d * 3.70 * cos(dot(p, d)*3.70 + t*3.6) * 0.45;
+            d = normalize(vec2(-0.95, -0.25)); g += d * 5.30 * cos(dot(p, d)*5.30 + t*4.3) * 0.35;
+            return g;
+          }
+
           void main(){
-            vec3 N = normalize(vNormal);
+            vec3 N0 = normalize(vNormal);
+            // rougher water (more wind / height) spreads the glints over a wider path
+            float rippleAmp = 0.010 + 0.0016*uWind + 0.006*uHeight;
+            vec2 g = rippleSlope(vWorldPos.xz, uTime * (0.8 + 0.02*uWind)) * rippleAmp;
+            vec3 N = normalize(N0 + vec3(-g.x, 0.0, -g.y));
             vec3 V = normalize(uCamPos - vWorldPos);
             vec3 L = normalize(uSunDir);
 
@@ -626,7 +645,7 @@
             col += vec3(1.0) * sparkle * (0.45 + 0.35*F) * uSparkleGain;
 
             // subtle foam on crests
-            float foam = smoothstep(0.58, 0.94, 1.0 - N.y);
+            float foam = smoothstep(0.58, 0.94, 1.0 - N0.y);
             col = mix(col, vec3(0.86, 0.93, 1.00), foam * 0.15);
 
             // contrast curve (gentle)
@@ -657,9 +676,10 @@
         fill.intensity = THREE.MathUtils.lerp(0.18, 0.42, t);
         ambient.intensity = THREE.MathUtils.lerp(0.12, 0.22, t);
 
-        // shift key slightly for nicer glints
+        // shift key slightly for nicer glints. It sits across the water from the default camera
+        // (orbit yaw 1.05), a little right of centre; behind the camera its glints never reach the view.
         const elev = THREE.MathUtils.lerp(0.16, 0.62, t);
-        const azim = 0.30;
+        const azim = 1.05 + Math.PI + 0.20;
         const r = 120.0;
         const x = Math.cos(azim) * r;
         const z = Math.sin(azim) * r;
@@ -752,6 +772,10 @@
 
         oceanMat.uniforms.uCamPos.value.copy(camera.position);
         oceanMat.uniforms.uSunDir.value.copy(key.position).normalize();
+
+        if (bgReady && skyMat.uniforms.uUseBG.value < 1.0){
+          skyMat.uniforms.uUseBG.value = Math.min(1.0, skyMat.uniforms.uUseBG.value + dt / 1.5);
+        }
 
         renderer.render(scene, camera);
 
