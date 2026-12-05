@@ -163,7 +163,7 @@
     </div>
 
     <div class="desc">
-      Deep night sky with stars, plus layered ocean waves and subtle specular sparkle.
+      Moonlit night sky with stars, plus layered ocean waves rolling onto a beach and subtle specular sparkle.
     </div>
 
     <div class="row">
@@ -243,6 +243,76 @@
       gctx.putImageData(img, 0, 0);
     }
 
+    // ---- Helpers (procedural textures) ----
+    function makeMoonTexture(size = 512){
+      const c = document.createElement("canvas");
+      c.width = c.height = size;
+      const ctx = c.getContext("2d");
+
+      // background transparent
+      ctx.clearRect(0,0,size,size);
+
+      // soft disc
+      const cx = size/2, cy = size/2, r = size*0.42;
+      const grad = ctx.createRadialGradient(cx - r*0.15, cy - r*0.15, r*0.08, cx, cy, r);
+      grad.addColorStop(0.00, "rgba(245,248,255,1.0)");
+      grad.addColorStop(0.45, "rgba(224,232,245,1.0)");
+      grad.addColorStop(0.75, "rgba(200,210,225,1.0)");
+      grad.addColorStop(1.00, "rgba(160,170,190,0.0)");
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI*2);
+      ctx.closePath();
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      // craters (subtle)
+      function crater(x,y,rr,a){
+        const g = ctx.createRadialGradient(x-rr*0.2, y-rr*0.2, rr*0.05, x, y, rr);
+        g.addColorStop(0.0, `rgba(210,220,235,${a})`);
+        g.addColorStop(0.6, `rgba(170,180,200,${a*0.9})`);
+        g.addColorStop(1.0, `rgba(120,130,150,0)`);
+        ctx.beginPath();
+        ctx.arc(x,y,rr,0,Math.PI*2);
+        ctx.fillStyle = g;
+        ctx.fill();
+      }
+      for (let i=0;i<22;i++){
+        const ang = Math.random()*Math.PI*2;
+        const rad = Math.random()*r*0.82;
+        const x = cx + Math.cos(ang)*rad;
+        const y = cy + Math.sin(ang)*rad;
+        crater(x,y, r*(0.03 + Math.random()*0.09), 0.18 + Math.random()*0.10);
+      }
+
+      // edge feather: keep the disc (alpha 1 inside 0.9r), fade it out toward the rim
+      const edge = ctx.createRadialGradient(cx, cy, r*0.90, cx, cy, r*1.05);
+      edge.addColorStop(0.0, "rgba(255,255,255,1.0)");
+      edge.addColorStop(1.0, "rgba(255,255,255,0.0)");
+      ctx.globalCompositeOperation = "destination-in";
+      ctx.fillStyle = edge;
+      ctx.fillRect(0, 0, size, size);
+      ctx.globalCompositeOperation = "source-over";
+
+      return c;
+    }
+
+    function makeGlowTexture(size = 512){
+      const c = document.createElement("canvas");
+      c.width = c.height = size;
+      const ctx = c.getContext("2d");
+      ctx.clearRect(0,0,size,size);
+      const cx = size/2, cy = size/2;
+      const g = ctx.createRadialGradient(cx, cy, size*0.05, cx, cy, size*0.5);
+      g.addColorStop(0.0, "rgba(210,230,255,0.55)");
+      g.addColorStop(0.2, "rgba(210,230,255,0.28)");
+      g.addColorStop(0.55,"rgba(210,230,255,0.08)");
+      g.addColorStop(1.0, "rgba(210,230,255,0.0)");
+      ctx.fillStyle = g;
+      ctx.fillRect(0,0,size,size);
+      return c;
+    }
+
     try{
       if (!hasWebGL()) throw new Error("WebGL not available. Enable hardware acceleration.");
 
@@ -292,10 +362,12 @@
       const camera = new THREE.PerspectiveCamera(52, window.innerWidth / window.innerHeight, 0.05, 6000);
 
       // ---------- Minimal orbit (no OrbitControls dependency) ----------
+      // Shoreline at z = 0: beach toward -z, sea toward +z. yaw = -PI/2 stands the camera on the
+      // beach looking out to sea.
       const orbit = {
-        target: new THREE.Vector3(0, 1.05, 0),
+        target: new THREE.Vector3(0, 1.05, 5),
         radius: 22,
-        yaw: 1.05,
+        yaw: -Math.PI / 2,
         pitch: 0.18,
         minRadius: 10,
         maxRadius: 80,
@@ -407,12 +479,25 @@
             return on * core * tw;
           }
 
+          // The photo by view direction: only its sky (rows above the mountains) over the upper
+          // hemisphere, centred straight out to sea (+z), at roughly its own proportions. Near the
+          // wrap-around behind the camera it blends into a mirror of the opposite edge, so no seam.
+          vec3 skyPhoto(vec3 d){
+            float u = 0.5 - atan(d.x, d.z) / 6.2831853;
+            float v = 0.52 + 0.48 * asin(clamp(d.y, 0.0, 1.0)) / 1.5707963;
+            vec3 a = texture2D(uBG, vec2(u, v)).rgb;
+            vec3 b = texture2D(uBG, vec2(1.0 - u, v)).rgb;
+            return mix(a, b, smoothstep(0.88, 1.0, u));
+          }
+
           void main(){
             // deep night base (#050F1E)
             vec3 base = vec3(5.0/255.0, 15.0/255.0, 30.0/255.0);
+            vec3 dir = normalize(vDir);
 
-            // gentle vertical gradient, slightly brighter near horizon
-            float h = clamp(vDir.y * 0.5 + 0.5, 0.0, 1.0);
+            // gentle vertical gradient, slightly brighter near horizon; below the horizon it holds
+            // the horizon colour, which the sea's fog also fades to (setHorizonFog)
+            float h = clamp(max(dir.y, 0.0) * 0.5 + 0.5, 0.0, 1.0);
             vec3 top = base * 0.85;
             vec3 mid = base * 1.05;
             vec3 bot = base * 1.25;
@@ -423,13 +508,15 @@
             float s1 = starField(vUv);
             float s2 = bigStars(vUv);
             vec3 starCol = vec3(0.70, 0.85, 1.0);
-            col += starCol * (s1 * 0.42 + s2 * 0.85);
+            // stars and photo fade out over the last few degrees above the horizon
+            float above = smoothstep(0.0, 0.12, dir.y);
+            col += starCol * (s1 * 0.42 + s2 * 0.85) * above;
 
             // optional background image (very subtle, acts like nebula tint)
             if (uUseBG > 0.0){
-              vec3 bg = texture2D(uBG, vUv).rgb;
+              vec3 bg = skyPhoto(dir);
               // keep it subtle and dark
-              col = mix(col, bg * 0.32 + col * 0.68, 0.32 * uUseBG);
+              col = mix(col, bg * 0.32 + col * 0.68, 0.32 * uUseBG * above);
             }
 
             // lighting slider slightly boosts sky clarity (not too much)
@@ -444,10 +531,45 @@
       let bgReady = false;
       new THREE.TextureLoader().load("./huan-xiang-shi-xing-xi-bei-jing.jpg", (t) => {
         t.colorSpace = THREE.SRGBColorSpace;
-        t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy?.() || 1);
+        // no mipmaps: it's magnified on screen anyway, and the u wrap-around in skyPhoto would
+        // otherwise pick the blurriest level along the seam
+        t.generateMipmaps = false;
+        t.minFilter = THREE.LinearFilter;
         skyMat.uniforms.uBG.value = t;
         bgReady = true;
       }, undefined, () => {}); // missing image: keep the procedural sky
+
+      // Raw (shader-space) sky colour at the horizon: the sky shader's gradient there (1.065 x base)
+      // times its lighting factor. Sea and beach fog fade to it so the far water meets the sky with no
+      // line. (THREE.Color(0x050F1E) is converted to linear, i.e. much darker than the raw sky.)
+      const horizonFog = new THREE.Color();
+      function setHorizonFog(t){
+        const k = 1.065 * (0.92 + 0.18 * t);
+        horizonFog.setRGB(5/255 * k, 15/255 * k, 30/255 * k, THREE.LinearSRGBColorSpace);
+      }
+      setHorizonFog(parseFloat(ui.light.value));
+
+      // ---------- Moon (sprite + glow), placed along the key light in applyLighting ----------
+      const moonTex = new THREE.CanvasTexture(makeMoonTexture(768));
+      moonTex.colorSpace = THREE.SRGBColorSpace;
+      const glowTex = new THREE.CanvasTexture(makeGlowTexture(768));
+      glowTex.colorSpace = THREE.SRGBColorSpace;
+
+      // fog: false — at 1400 units the scene's FogExp2 would otherwise fade the moon out completely.
+      const moonSprite = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: moonTex, color: 0xffffff, transparent: true, depthWrite: false, fog: false
+      }));
+      const moonGlow = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: glowTex, color: 0xcfe3ff, transparent: true, depthWrite: false, fog: false,
+        blending: THREE.AdditiveBlending, opacity: 0.85
+      }));
+      moonSprite.scale.set(120, 120, 1);
+      moonGlow.scale.set(250, 250, 1);
+
+      const moonGroup = new THREE.Group();
+      moonGroup.add(moonGlow);
+      moonGroup.add(moonSprite);
+      scene.add(moonGroup);
 
       // ---------- Lighting (night: bluish key + soft fill) ----------
       const ambient = new THREE.AmbientLight(0x9fb8ff, 0.16);
@@ -462,11 +584,37 @@
       scene.add(fill);
 
       // ---------- Ocean shader (layered waves + brighter sparkle) ----------
-      const oceanSize = 1100;
+      const oceanSize = 1600;   // width along the shore
+      const oceanDepth = 900;   // from just behind the shoreline out to sea
       const segments = isMobile ? 240 : 420;
 
-      const oceanGeo = new THREE.PlaneGeometry(oceanSize, oceanSize, segments, segments);
+      // Beach height profile shared by the ocean and beach shaders so the waterline lines up:
+      // > 0 is dry sand rising inland, < 0 is the sea floor dropping away offshore.
+      const SHORE_PROFILE = `
+          float shoreHeight(float z){
+            float s = uShoreZ - z;
+            return s > 0.0 ? 1.6 * (1.0 - exp(-s / 28.0)) : 0.10 * s;
+          }
+          float shoreSlope(float z){ // d(shoreHeight)/dz
+            float s = uShoreZ - z;
+            return s > 0.0 ? -(1.6 / 28.0) * exp(-s / 28.0) : -0.10;
+          }
+      `;
+
+      // Pack rows/columns toward the shoreline and the centre, where the camera looks,
+      // so the waterline and near-shore swell aren't faceted.
+      const oceanGeo = new THREE.PlaneGeometry(2, 1, segments, segments);
       oceanGeo.rotateX(-Math.PI/2);
+      {
+        const p = oceanGeo.attributes.position;
+        for (let i = 0; i < p.count; i++){
+          const u = p.getX(i);         // [-1, 1] along the shore
+          const v = p.getZ(i) + 0.5;   // [0, 1] out to sea
+          p.setX(i, Math.sign(u) * Math.pow(Math.abs(u), 1.6) * oceanSize * 0.5);
+          p.setZ(i, -24.0 + v * v * oceanDepth);
+        }
+        oceanGeo.computeBoundingSphere();
+      }
 
       const oceanMat = new THREE.ShaderMaterial({
         transparent: false,
@@ -477,8 +625,9 @@
           uLight:  { value: parseFloat(ui.light.value) },
           uSunDir: { value: new THREE.Vector3().copy(key.position).normalize() },
           uCamPos: { value: new THREE.Vector3() },
-          uFogColor:   { value: new THREE.Color(0x050F1E) },
+          uFogColor:   { value: horizonFog },
           uFogDensity: { value: 0.0026 },
+          uShoreZ: { value: 0.0 },  // shoreline at z = 0
 
           // brighter water palette
           uDeep:    { value: new THREE.Color(0x082033) },
@@ -495,9 +644,17 @@
           uniform float uWind;
           uniform float uHeight;
           uniform float uNormalBoost;
+          uniform float uShoreZ;
 
           varying vec3 vWorldPos;
           varying vec3 vNormal;
+
+          ${SHORE_PROFILE}
+
+          // Smooth max(x, 0) with a knee of width k (overflow-safe softplus).
+          float softPlus(float x, float k){
+            return max(x, 0.0) + k * log(1.0 + exp(-abs(x) / k));
+          }
 
           vec3 gerstner(vec2 xz, vec2 dir, float steep, float amp, float freq, float speed, inout vec3 nAcc){
             float t = uTime * speed;
@@ -524,8 +681,13 @@
             float wind = max(uWind, 0.0);
             float H = uHeight;
 
-            // wind direction
-            vec2 wdir = normalize(vec2(1.0, 0.28));
+            // Near the shore the swell grows a little (shoaling), then dies out under the beach.
+            float shore = 1.0 - smoothstep(uShoreZ + 4.0, uShoreZ + 70.0, xz.y);
+            float oceanMask = smoothstep(uShoreZ - 12.0, uShoreZ + 10.0, xz.y);
+            float shoal = 1.0 + shore * (0.22 + 0.018 * wind);
+
+            // wind direction; gerstner() moves each wave along -dir, so the swell rolls in toward the beach (-z)
+            vec2 wdir = normalize(vec2(-0.28, 1.0));
             vec2 d1 = normalize(wdir + vec2( 0.18, -0.06));
             vec2 d2 = normalize(wdir + vec2(-0.10,  0.14));
             vec2 d3 = normalize(wdir + vec2( 0.08,  0.22));
@@ -539,8 +701,8 @@
             vec3 disp = vec3(0.0);
 
             // layered waves (more mid-frequency detail)
-            disp += gerstner(xz, d1, 0.60, 0.95*H, 0.040, 1.00*w, nAcc);
-            disp += gerstner(xz, d2, 0.52, 0.62*H, 0.070, 1.35*w, nAcc);
+            disp += gerstner(xz, d1, 0.60, 0.95*H*shoal, 0.040, 1.00*w, nAcc);
+            disp += gerstner(xz, d2, 0.52, 0.62*H*shoal, 0.070, 1.35*w, nAcc);
             disp += gerstner(xz, d3, 0.42, 0.42*H, 0.115, 1.90*w, nAcc);
             disp += gerstner(xz, d4, 0.30, 0.26*H, 0.175, 2.45*w, nAcc);
             disp += gerstner(xz, d5, 0.22, 0.16*H, 0.265, 3.05*w, nAcc);
@@ -554,10 +716,16 @@
             float micro = (r1*0.10 + r2*0.08 + r3*0.05) * (0.28 + 0.02*wind) * (0.40 + 0.55*H);
             disp.y += micro;
 
+            disp *= oceanMask;
             pos += disp;
 
-            // boost normals so specular has rich breakup
-            nAcc.xz *= uNormalBoost;
+            // Troughs ease onto the sloping sea floor instead of dipping through it, so sand never
+            // shows offshore; the knee scales with depth so deep water is effectively untouched.
+            float floorY = min(shoreHeight(pos.z), 0.0) + 0.06;
+            pos.y = floorY + softPlus(pos.y - floorY, 0.02 + 0.25*min(0.06 - floorY, 2.0));
+
+            // boost normals so specular has rich breakup (flat where the waves die out under the beach)
+            nAcc.xz *= uNormalBoost * oceanMask;
             vNormal = normalize(nAcc);
 
             vec4 wp = modelMatrix * vec4(pos, 1.0);
@@ -579,9 +747,38 @@
           uniform vec3 uDeep;
           uniform vec3 uShallow;
           uniform float uSparkleGain;
+          uniform float uShoreZ;
 
           varying vec3 vWorldPos;
           varying vec3 vNormal;
+
+          ${SHORE_PROFILE}
+
+          float hash(vec2 p){
+            p = fract(p * vec2(123.34, 456.21));
+            p += dot(p, p + 34.345);
+            return fract(p.x * p.y);
+          }
+          float noise(vec2 p){
+            vec2 i = floor(p);
+            vec2 f = fract(p);
+            float a = hash(i);
+            float b = hash(i + vec2(1.0, 0.0));
+            float c = hash(i + vec2(0.0, 1.0));
+            float d = hash(i + vec2(1.0, 1.0));
+            vec2 u = f*f*(3.0 - 2.0*f);
+            return mix(a, b, u.x) + (c - a)*u.y*(1.0 - u.x) + (d - b)*u.x*u.y;
+          }
+          float fbm(vec2 p){
+            float v = 0.0;
+            float a = 0.5;
+            for (int i = 0; i < 4; i++){
+              v += noise(p) * a;
+              p = p*2.03 + vec2(13.7, 31.1);
+              a *= 0.5;
+            }
+            return v;
+          }
 
           float fresnelSchlick(float cosTheta, float F0){
             return F0 + (1.0 - F0) * pow(1.0 - cosTheta, 5.0);
@@ -648,6 +845,14 @@
             float foam = smoothstep(0.58, 0.94, 1.0 - N0.y);
             col = mix(col, vec3(0.86, 0.93, 1.00), foam * 0.15);
 
+            // lacy foam where the water thins out over the sand (0.018 = beach mesh offset): the waterline
+            float waterDepth = vWorldPos.y - (shoreHeight(vWorldPos.z) + 0.018);
+            if (waterDepth < 0.16 + 0.05*uHeight){ // only the thin strip at the waterline pays for the lace
+              float lace = fbm(vWorldPos.xz*vec2(0.42, 0.75) + vec2(uTime*0.10, -uTime*0.35));
+              float edgeFoam = (1.0 - smoothstep(0.03, 0.16 + 0.05*uHeight, waterDepth)) * smoothstep(0.40, 0.66, lace + 0.04);
+              col = mix(col, vec3(0.80, 0.88, 0.97) * (0.40 + 0.60*uLight), edgeFoam * 0.45);
+            }
+
             // contrast curve (gentle)
             col = pow(col, vec3(0.92));
 
@@ -665,6 +870,191 @@
       ocean.position.y = 0.0;
       scene.add(ocean);
 
+      // ---------- Beach (sand + wet reflection + wash) ----------
+      // Spans z = -900 (inland, behind the camera) to +60 (under the water), rows packed around the
+      // waterline so the sand/sea intersection is smooth instead of following big triangles.
+      const beachGeo = new THREE.PlaneGeometry(2, 1, isMobile ? 180 : 320, isMobile ? 140 : 240);
+      beachGeo.rotateX(-Math.PI/2);
+      {
+        const p = beachGeo.attributes.position;
+        const wSea = Math.sqrt(60 / 900);
+        for (let i = 0; i < p.count; i++){
+          const u = p.getX(i);                                    // [-1, 1] along the shore
+          const w = THREE.MathUtils.lerp(-1.0, wSea, p.getZ(i) + 0.5);
+          p.setX(i, Math.sign(u) * Math.pow(Math.abs(u), 1.6) * oceanSize * 0.5);
+          p.setZ(i, Math.sign(w) * w * w * 900);
+        }
+        beachGeo.translate(0, 0.018, 0);
+        beachGeo.computeBoundingSphere();
+      }
+
+      const beachMat = new THREE.ShaderMaterial({
+        transparent: false,
+        uniforms: {
+          uTime: { value: 0 },
+          uLight: { value: parseFloat(ui.light.value) },
+          uWind: { value: parseFloat(ui.wind.value) },
+          uHeight: { value: parseFloat(ui.height.value) },
+          uSunDir: { value: new THREE.Vector3().copy(key.position).normalize() },
+          uCamPos: { value: new THREE.Vector3() },
+          uShoreZ: { value: 0.0 }, // shoreline at z = 0
+          uFogColor: { value: horizonFog },
+          uFogDensity: { value: 0.0026 },
+        },
+        vertexShader: `
+          precision highp float;
+          uniform float uTime;
+          uniform float uShoreZ;
+          varying vec3 vWorldPos;
+          varying vec3 vN;
+
+          ${SHORE_PROFILE}
+
+          // gentle micro displacement on sand (tiny)
+          float hash(vec2 p){
+            p = fract(p*vec2(123.34, 345.45));
+            p += dot(p, p+34.345);
+            return fract(p.x*p.y);
+          }
+          float noise(vec2 p){
+            vec2 i = floor(p);
+            vec2 f = fract(p);
+            float a = hash(i);
+            float b = hash(i+vec2(1.0,0.0));
+            float c = hash(i+vec2(0.0,1.0));
+            float d = hash(i+vec2(1.0,1.0));
+            vec2 u = f*f*(3.0-2.0*f);
+            return mix(a,b,u.x) + (c-a)*u.y*(1.0-u.x) + (d-b)*u.x*u.y;
+          }
+
+          void main(){
+            vec3 pos = position;
+
+            // beach slope (dips under the water past the shoreline) + tiny sand ripples
+            float n = noise(pos.xz*0.05 + vec2(uTime*0.02, 0.0));
+            float n2 = noise(pos.xz*0.11 - vec2(0.0, uTime*0.018));
+            pos.y += shoreHeight(pos.z) + (n*0.06 + n2*0.04 - 0.05);
+
+            // pseudo normal from gradient
+            float e = 0.8;
+            float nx1 = noise((pos.xz+vec2(e,0.0))*0.05);
+            float nx2 = noise((pos.xz-vec2(e,0.0))*0.05);
+            float nz1 = noise((pos.xz+vec2(0.0,e))*0.05);
+            float nz2 = noise((pos.xz-vec2(0.0,e))*0.05);
+            vN = normalize(vec3(-(nx1-nx2), 2.0, -(nz1-nz2) - 2.0*shoreSlope(pos.z)));
+
+            vec4 wp = modelMatrix * vec4(pos, 1.0);
+            vWorldPos = wp.xyz;
+            gl_Position = projectionMatrix * viewMatrix * wp;
+          }
+        `,
+        fragmentShader: `
+          precision highp float;
+
+          uniform float uTime;
+          uniform float uLight;
+          uniform float uWind;
+          uniform float uHeight;
+          uniform vec3  uSunDir;
+          uniform vec3  uCamPos;
+          uniform float uShoreZ;
+
+          uniform vec3  uFogColor;
+          uniform float uFogDensity;
+
+          varying vec3 vWorldPos;
+          varying vec3 vN;
+
+          float sat(float x){ return clamp(x, 0.0, 1.0); }
+          float fresnel(float cosTheta, float F0){
+            return F0 + (1.0 - F0) * pow(1.0 - cosTheta, 5.0);
+          }
+
+          float hash(vec2 p){
+            p = fract(p*vec2(123.34, 345.45));
+            p += dot(p, p+34.345);
+            return fract(p.x*p.y);
+          }
+          float noise(vec2 p){
+            vec2 i = floor(p);
+            vec2 f = fract(p);
+            float a = hash(i);
+            float b = hash(i+vec2(1.0,0.0));
+            float c = hash(i+vec2(0.0,1.0));
+            float d = hash(i+vec2(1.0,1.0));
+            vec2 u = f*f*(3.0-2.0*f);
+            return mix(a,b,u.x) + (c-a)*u.y*(1.0-u.x) + (d-b)*u.x*u.y;
+          }
+
+          void main(){
+            vec3 N = normalize(vN);
+            vec3 V = normalize(uCamPos - vWorldPos);
+            vec3 L = normalize(uSunDir);
+
+            // Dry sand base
+            vec3 drySand = vec3(0.12, 0.12, 0.11);
+            vec3 coolSand = vec3(0.10, 0.11, 0.12);
+
+            // Color variation
+            float n = noise(vWorldPos.xz*0.06) * 0.5 + noise(vWorldPos.xz*0.14)*0.5;
+            vec3 sand = mix(drySand, coolSand, sat(n*0.9));
+
+            // Wetness: sand near the shoreline (z = uShoreZ) is wet, darker and reflective.
+            float distToShore = (uShoreZ - vWorldPos.z); // >0 means inland
+            // Runup stays within a few units of the real waterline (the ocean mesh reaches ~z = -3).
+            float runupMax = 7.0 + uHeight*4.0 + uWind*0.15;
+            float edgeWarp = (noise(vWorldPos.xz*0.055 + vec2(uTime*0.04, -uTime*0.02)) - 0.5) * 6.0;
+            float tidePulse = 0.5 + 0.5*sin(uTime*(0.48 + uWind*0.014) + noise(vec2(vWorldPos.x*0.025, 4.7))*2.4);
+            float runup = mix(1.5, runupMax, smoothstep(0.10, 0.92, tidePulse));
+
+            float wetBase = sat(1.0 - smoothstep(3.0, 16.0 + uHeight*4.0, distToShore + edgeWarp*0.30));
+            float freshWash = 1.0 - smoothstep(0.0, 6.0 + uHeight*1.5, abs(distToShore - runup + edgeWarp));
+            float wet = sat(max(wetBase, freshWash*(0.35 + 0.18*uHeight)));
+            wet = pow(wet, 1.2);
+
+            vec3 wetSand = sand * vec3(0.55, 0.58, 0.62); // darker
+            vec3 col = mix(sand, wetSand, wet);
+
+            // Shore wash: moving, broken foam lace instead of a single straight band.
+            float lace = noise(vWorldPos.xz*vec2(0.30, 0.55) + vec2(uTime*0.12, -uTime*0.22));
+            lace = smoothstep(0.34, 0.86, lace + noise(vWorldPos.xz*0.9)*0.22);
+            float foamBand = 1.0 - smoothstep(0.3, 1.3 + uHeight*0.5, abs(distToShore - runup + edgeWarp));
+            float recedingRim = 1.0 - smoothstep(0.8, 3.8, abs(distToShore - runup*0.48 - edgeWarp*0.4));
+            float foamEdge = sat(foamBand*lace + recedingRim*lace*0.26 + wetBase*0.12);
+
+            // Reflection approximation on wet sand
+            float cosTheta = sat(dot(N, V));
+            float F = fresnel(cosTheta, 0.02);
+            vec3 skyRef = vec3(0.06, 0.08, 0.12);
+            // moon glint
+            vec3 R = reflect(-V, N);
+            float align = pow(max(dot(R, L), 0.0), 30.0);
+            vec3 moonGlint = vec3(0.75, 0.86, 1.00) * align * (0.10 + 0.95*uLight);
+
+            vec3 refl = skyRef * (0.35 + 0.55*uLight) + moonGlint;
+            col = mix(col, col + refl, wet * F * 0.85);
+
+            // Foam color on wash (moonlit, not self-lit)
+            vec3 foamCol = vec3(0.80, 0.88, 0.97) * (0.40 + 0.60*uLight);
+            col = mix(col, foamCol, foamEdge * 0.55);
+
+            // Subtle shading from moon
+            float ndl = max(dot(N, L), 0.0);
+            col += vec3(0.25, 0.30, 0.38) * ndl * (0.12 + 0.30*uLight) * (0.6 + wet*0.9);
+
+            // Fog
+            float dist = length(uCamPos - vWorldPos);
+            float fog = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
+            col = mix(col, uFogColor, sat(fog));
+
+            gl_FragColor = vec4(col, 1.0);
+          }
+        `
+      });
+
+      const beach = new THREE.Mesh(beachGeo, beachMat);
+      scene.add(beach);
+
       // ---------- UI hooks ----------
       let paused = false;
 
@@ -676,18 +1066,26 @@
         fill.intensity = THREE.MathUtils.lerp(0.18, 0.42, t);
         ambient.intensity = THREE.MathUtils.lerp(0.12, 0.22, t);
 
-        // shift key slightly for nicer glints. It sits across the water from the default camera
-        // (orbit yaw 1.05), a little right of centre; behind the camera its glints never reach the view.
+        // shift key slightly for nicer glints. The key light is the moon: low over the sea (+z), a
+        // little right of centre, so the moon and its glitter path are in the default view.
         const elev = THREE.MathUtils.lerp(0.16, 0.62, t);
-        const azim = 1.05 + Math.PI + 0.20;
+        const azim = Math.PI / 2 + 0.20;
         const r = 120.0;
         const x = Math.cos(azim) * r;
         const z = Math.sin(azim) * r;
-        const y = THREE.MathUtils.lerp(20, 80, elev);
+        const y = THREE.MathUtils.lerp(12, 36, elev);
         key.position.set(x, y, z);
 
+        const moonDir = key.position.clone().normalize();
+        moonGroup.position.copy(moonDir).multiplyScalar(1400);
+        moonSprite.material.opacity = THREE.MathUtils.lerp(0.55, 1.0, t);
+        moonGlow.material.opacity   = THREE.MathUtils.lerp(0.25, 0.95, t);
+
         oceanMat.uniforms.uLight.value = t;
-        oceanMat.uniforms.uSunDir.value.copy(key.position).normalize();
+        oceanMat.uniforms.uSunDir.value.copy(moonDir);
+        beachMat.uniforms.uLight.value = t;
+        beachMat.uniforms.uSunDir.value.copy(moonDir);
+        setHorizonFog(t);
 
         // exposure up a bit for sparkle
         renderer.toneMappingExposure = THREE.MathUtils.lerp(1.05, 1.18, t);
@@ -705,6 +1103,8 @@
 
         oceanMat.uniforms.uWind.value = wind;
         oceanMat.uniforms.uHeight.value = h;
+        beachMat.uniforms.uWind.value = wind;
+        beachMat.uniforms.uHeight.value = h;
 
         // richer micro-normal breakup with more wind/height
         oceanMat.uniforms.uNormalBoost.value = 9.2 + wind*0.16 + h*1.35;
@@ -718,9 +1118,9 @@
         applyWindAndHeight();
         applyLighting(parseFloat(ui.light.value));
 
-        orbit.target.set(0, 1.05, 0);
+        orbit.target.set(0, 1.05, 5);
         orbit.radius = 22;
-        orbit.yaw = 1.05;
+        orbit.yaw = -Math.PI / 2;
         orbit.pitch = 0.18;
         updateCamera();
       });
@@ -767,11 +1167,13 @@
         const dt = clock.getDelta();
         if (!paused){
           oceanMat.uniforms.uTime.value += dt;
+          beachMat.uniforms.uTime.value += dt;
           skyMat.uniforms.uTime.value += dt;
         }
 
         oceanMat.uniforms.uCamPos.value.copy(camera.position);
         oceanMat.uniforms.uSunDir.value.copy(key.position).normalize();
+        beachMat.uniforms.uCamPos.value.copy(camera.position);
 
         if (bgReady && skyMat.uniforms.uUseBG.value < 1.0){
           skyMat.uniforms.uUseBG.value = Math.min(1.0, skyMat.uniforms.uUseBG.value + dt / 1.5);
