@@ -589,15 +589,39 @@
       const segments = isMobile ? 240 : 420;
 
       // Beach height profile shared by the ocean and beach shaders so the waterline lines up:
-      // > 0 is dry sand rising inland, < 0 is the sea floor dropping away offshore.
+      // > 0 is dry sand rising inland, < 0 is the sea floor dropping away offshore. Offshore the slope
+      // eases from the beach's 1.6/28 to 0.10, so the sand normal (and its sheen) has no crease at the shoreline.
       const SHORE_PROFILE = `
           float shoreHeight(float z){
             float s = uShoreZ - z;
-            return s > 0.0 ? 1.6 * (1.0 - exp(-s / 28.0)) : 0.10 * s;
+            return s > 0.0 ? 1.6 * (1.0 - exp(-s / 28.0))
+                           : 0.10 * s + (0.10 - 1.6 / 28.0) * 10.0 * (1.0 - exp(s / 10.0));
           }
           float shoreSlope(float z){ // d(shoreHeight)/dz
             float s = uShoreZ - z;
-            return s > 0.0 ? -(1.6 / 28.0) * exp(-s / 28.0) : -0.10;
+            return s > 0.0 ? -(1.6 / 28.0) * exp(-s / 28.0)
+                           : -(0.10 - (0.10 - 1.6 / 28.0) * exp(s / 10.0));
+          }
+          // Value noise for the sand ripples (own name so it can sit next to each shader's noise()).
+          float sandHash(vec2 p){
+            p = fract(p*vec2(123.34, 345.45));
+            p += dot(p, p+34.345);
+            return fract(p.x*p.y);
+          }
+          float sandNoise(vec2 p){
+            vec2 i = floor(p);
+            vec2 f = fract(p);
+            float a = sandHash(i);
+            float b = sandHash(i+vec2(1.0,0.0));
+            float c = sandHash(i+vec2(0.0,1.0));
+            float d = sandHash(i+vec2(1.0,1.0));
+            vec2 u = f*f*(3.0-2.0*f);
+            return mix(a,b,u.x) + (c-a)*u.y*(1.0-u.x) + (d-b)*u.x*u.y;
+          }
+          // The sand surface itself: profile + low ripples, lifted 0.018. The ocean measures its
+          // depth against this, so its shallows fade out exactly where the water meets the sand.
+          float sandHeight(vec2 xz){
+            return shoreHeight(xz.y) + 0.018 + sandNoise(xz*0.05)*0.06 + sandNoise(xz*0.11)*0.04 - 0.05;
           }
       `;
 
@@ -617,7 +641,7 @@
       }
 
       const oceanMat = new THREE.ShaderMaterial({
-        transparent: false,
+        transparent: true, // only the shallows at the waterline are see-through (alpha < 1)
         uniforms: {
           uTime:   { value: 0 },
           uWind:   { value: parseFloat(ui.wind.value) },
@@ -845,12 +869,23 @@
             float foam = smoothstep(0.58, 0.94, 1.0 - N0.y);
             col = mix(col, vec3(0.86, 0.93, 1.00), foam * 0.15);
 
-            // lacy foam where the water thins out over the sand (0.018 = beach mesh offset): the waterline
-            float waterDepth = vWorldPos.y - (shoreHeight(vWorldPos.z) + 0.018);
-            if (waterDepth < 0.16 + 0.05*uHeight){ // only the thin strip at the waterline pays for the lace
-              float lace = fbm(vWorldPos.xz*vec2(0.42, 0.75) + vec2(uTime*0.10, -uTime*0.35));
-              float edgeFoam = (1.0 - smoothstep(0.03, 0.16 + 0.05*uHeight, waterDepth)) * smoothstep(0.40, 0.66, lace + 0.04);
-              col = mix(col, vec3(0.80, 0.88, 0.97) * (0.40 + 0.60*uLight), edgeFoam * 0.45);
+            // Where the water thins out over the sand it turns see-through, so the sea fades into the
+            // wet beach instead of ending at a hard mesh intersection; a lace of foam rides the
+            // leading edge of each swash and fades in over the last few cm so it has no edge either.
+            float waterDepth = vWorldPos.y - sandHeight(vWorldPos.xz);
+            float alpha = smoothstep(0.0, 0.50 + 0.12*uHeight, waterDepth);
+            float foamReach = 0.24 + 0.06*uHeight;
+            if (waterDepth < foamReach){ // only the thin strip at the waterline pays for the lace
+              float lace = fbm(vWorldPos.xz*vec2(0.55, 0.95) + vec2(uTime*0.10, -uTime*0.35));
+              // thin strands where the noise crosses a level plus a few denser clumps, not flat blobs;
+              // the noise also ragged-edges the front so it doesn't follow the straight depth contour
+              float strands = 1.0 - smoothstep(0.0, 0.07, abs(lace - 0.50));
+              float clumps = smoothstep(0.52, 0.72, lace);
+              float front = smoothstep(0.0, 0.08, waterDepth + (lace - 0.5)*0.10)
+                          * (1.0 - smoothstep(0.06, foamReach, waterDepth));
+              float edgeFoam = front * max(strands*0.75, clumps);
+              col = mix(col, vec3(0.80, 0.88, 0.97) * (0.40 + 0.60*uLight), edgeFoam * 0.80);
+              alpha = max(alpha, edgeFoam * 0.80);
             }
 
             // contrast curve (gentle)
@@ -861,7 +896,7 @@
             float fog = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
             col = mix(col, uFogColor, clamp(fog, 0.0, 1.0));
 
-            gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+            gl_FragColor = vec4(clamp(col, 0.0, 1.0), alpha);
           }
         `
       });
@@ -884,14 +919,12 @@
           p.setX(i, Math.sign(u) * Math.pow(Math.abs(u), 1.6) * oceanSize * 0.5);
           p.setZ(i, Math.sign(w) * w * w * 900);
         }
-        beachGeo.translate(0, 0.018, 0);
         beachGeo.computeBoundingSphere();
       }
 
       const beachMat = new THREE.ShaderMaterial({
         transparent: false,
         uniforms: {
-          uTime: { value: 0 },
           uLight: { value: parseFloat(ui.light.value) },
           uWind: { value: parseFloat(ui.wind.value) },
           uHeight: { value: parseFloat(ui.height.value) },
@@ -903,44 +936,24 @@
         },
         vertexShader: `
           precision highp float;
-          uniform float uTime;
           uniform float uShoreZ;
           varying vec3 vWorldPos;
           varying vec3 vN;
 
           ${SHORE_PROFILE}
 
-          // gentle micro displacement on sand (tiny)
-          float hash(vec2 p){
-            p = fract(p*vec2(123.34, 345.45));
-            p += dot(p, p+34.345);
-            return fract(p.x*p.y);
-          }
-          float noise(vec2 p){
-            vec2 i = floor(p);
-            vec2 f = fract(p);
-            float a = hash(i);
-            float b = hash(i+vec2(1.0,0.0));
-            float c = hash(i+vec2(0.0,1.0));
-            float d = hash(i+vec2(1.0,1.0));
-            vec2 u = f*f*(3.0-2.0*f);
-            return mix(a,b,u.x) + (c-a)*u.y*(1.0-u.x) + (d-b)*u.x*u.y;
-          }
-
           void main(){
             vec3 pos = position;
 
             // beach slope (dips under the water past the shoreline) + tiny sand ripples
-            float n = noise(pos.xz*0.05 + vec2(uTime*0.02, 0.0));
-            float n2 = noise(pos.xz*0.11 - vec2(0.0, uTime*0.018));
-            pos.y += shoreHeight(pos.z) + (n*0.06 + n2*0.04 - 0.05);
+            pos.y = sandHeight(pos.xz);
 
             // pseudo normal from gradient
             float e = 0.8;
-            float nx1 = noise((pos.xz+vec2(e,0.0))*0.05);
-            float nx2 = noise((pos.xz-vec2(e,0.0))*0.05);
-            float nz1 = noise((pos.xz+vec2(0.0,e))*0.05);
-            float nz2 = noise((pos.xz-vec2(0.0,e))*0.05);
+            float nx1 = sandNoise((pos.xz+vec2(e,0.0))*0.05);
+            float nx2 = sandNoise((pos.xz-vec2(e,0.0))*0.05);
+            float nz1 = sandNoise((pos.xz+vec2(0.0,e))*0.05);
+            float nz2 = sandNoise((pos.xz-vec2(0.0,e))*0.05);
             vN = normalize(vec3(-(nx1-nx2), 2.0, -(nz1-nz2) - 2.0*shoreSlope(pos.z)));
 
             vec4 wp = modelMatrix * vec4(pos, 1.0);
@@ -951,7 +964,6 @@
         fragmentShader: `
           precision highp float;
 
-          uniform float uTime;
           uniform float uLight;
           uniform float uWind;
           uniform float uHeight;
@@ -999,28 +1011,21 @@
             float n = noise(vWorldPos.xz*0.06) * 0.5 + noise(vWorldPos.xz*0.14)*0.5;
             vec3 sand = mix(drySand, coolSand, sat(n*0.9));
 
-            // Wetness: sand near the shoreline (z = uShoreZ) is wet, darker and reflective.
+            // Wetness: the whole swash zone (as far up as the waves actually reach, plus a damp margin)
+            // is darker and glossy, starting right at the water, so the see-through shallows blend
+            // into it. The foam itself belongs to the water (ocean shader) and moves with it.
             float distToShore = (uShoreZ - vWorldPos.z); // >0 means inland
-            // Runup stays within a few units of the real waterline (the ocean mesh reaches ~z = -3).
-            float runupMax = 7.0 + uHeight*4.0 + uWind*0.15;
-            float edgeWarp = (noise(vWorldPos.xz*0.055 + vec2(uTime*0.04, -uTime*0.02)) - 0.5) * 6.0;
-            float tidePulse = 0.5 + 0.5*sin(uTime*(0.48 + uWind*0.014) + noise(vec2(vWorldPos.x*0.025, 4.7))*2.4);
-            float runup = mix(1.5, runupMax, smoothstep(0.10, 0.92, tidePulse));
+            float reach = 2.0 + 5.0*sqrt(uHeight) + 0.08*uWind;
+            float edgeWarp = (noise(vWorldPos.xz*0.055 + vec2(0.0, 3.1)) - 0.5) * 5.0;
+            float wet = 1.0 - smoothstep(reach*0.6, reach + 3.0, distToShore + edgeWarp);
+            // a thin film of water still on the sand just above the waterline: extra gloss
+            float film = 1.0 - smoothstep(0.0, reach*0.6, distToShore + edgeWarp*0.5);
 
-            float wetBase = sat(1.0 - smoothstep(3.0, 16.0 + uHeight*4.0, distToShore + edgeWarp*0.30));
-            float freshWash = 1.0 - smoothstep(0.0, 6.0 + uHeight*1.5, abs(distToShore - runup + edgeWarp));
-            float wet = sat(max(wetBase, freshWash*(0.35 + 0.18*uHeight)));
-            wet = pow(wet, 1.2);
-
-            vec3 wetSand = sand * vec3(0.55, 0.58, 0.62); // darker
-            vec3 col = mix(sand, wetSand, wet);
-
-            // Shore wash: moving, broken foam lace instead of a single straight band.
-            float lace = noise(vWorldPos.xz*vec2(0.30, 0.55) + vec2(uTime*0.12, -uTime*0.22));
-            lace = smoothstep(0.34, 0.86, lace + noise(vWorldPos.xz*0.9)*0.22);
-            float foamBand = 1.0 - smoothstep(0.3, 1.3 + uHeight*0.5, abs(distToShore - runup + edgeWarp));
-            float recedingRim = 1.0 - smoothstep(0.8, 3.8, abs(distToShore - runup*0.48 - edgeWarp*0.4));
-            float foamEdge = sat(foamBand*lace + recedingRim*lace*0.26 + wetBase*0.12);
+            // wet sand is darker and a little cooler; moonlight scales the albedo instead of being
+            // added on top (which made the wet sand brighter than the dry sand)
+            float ndl = max(dot(N, L), 0.0);
+            vec3 albedo = mix(sand, sand * vec3(0.56, 0.59, 0.64), wet);
+            vec3 col = albedo * (vec3(0.90, 0.95, 1.05) + vec3(0.90, 1.00, 1.15) * ndl * (0.35 + 0.95*uLight));
 
             // Reflection approximation on wet sand
             float cosTheta = sat(dot(N, V));
@@ -1032,15 +1037,7 @@
             vec3 moonGlint = vec3(0.75, 0.86, 1.00) * align * (0.10 + 0.95*uLight);
 
             vec3 refl = skyRef * (0.35 + 0.55*uLight) + moonGlint;
-            col = mix(col, col + refl, wet * F * 0.85);
-
-            // Foam color on wash (moonlit, not self-lit)
-            vec3 foamCol = vec3(0.80, 0.88, 0.97) * (0.40 + 0.60*uLight);
-            col = mix(col, foamCol, foamEdge * 0.55);
-
-            // Subtle shading from moon
-            float ndl = max(dot(N, L), 0.0);
-            col += vec3(0.25, 0.30, 0.38) * ndl * (0.12 + 0.30*uLight) * (0.6 + wet*0.9);
+            col += refl * (wet * F * 0.85 + film * 0.25);
 
             // Fog
             float dist = length(uCamPos - vWorldPos);
@@ -1167,7 +1164,6 @@
         const dt = clock.getDelta();
         if (!paused){
           oceanMat.uniforms.uTime.value += dt;
-          beachMat.uniforms.uTime.value += dt;
           skyMat.uniforms.uTime.value += dt;
         }
 
